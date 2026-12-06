@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>双编号词元 · NumPy 小模型本地试跑</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}" />
+</head>
+<body>
+  <header>
+    <h1>双编号词元 · NumPy 小模型本地试跑</h1>
+    <p class="sub">
+      两版终端共用同一个语言模型；新版词表只重排词元编号，词项与特殊词角色不变。
+      回包始终使用<strong>请求版本</strong>的编号。
+    </p>
+  </header>
+
+  <section class="card">
+    <h2>1. 运行状态</h2>
+    <div class="grid">
+      <div>当前启用版本：<code id="enabled-versions">加载中…</code></div>
+      <div>内存推理权重：<code id="weight-bytes">加载中…</code></div>
+      <div>累计受理：<code id="accepted-counts">-</code></div>
+      <div>累计拒绝：<code id="rejected-counts">-</code></div>
+    </div>
+    <div class="row">
+      <button id="btn-enable">启用新版 v2</button>
+      <button id="btn-disable" class="danger">撤下新版 v2</button>
+      <button id="btn-refresh">刷新状态</button>
+      <span id="admin-msg" class="msg"></span>
+    </div>
+    <div>
+      <h3>在途请求（延迟试算窗口内可见）</h3>
+      <pre id="inflight">[]</pre>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>2. 选版本输入前缀词元编号</h2>
+    <form id="score-form">
+      <label>版本
+        <select id="version">
+          <option value="v1">v1（旧版编号，始终可用）</option>
+          <option value="v2">v2（新版编号，可撤下）</option>
+        </select>
+      </label>
+      <label>前缀词元编号（逗号分隔，自动补 <code>&lt;bos&gt;</code>）
+        <input id="input-ids" value="4, 5, 6" size="28" />
+      </label>
+      <label>延迟试算秒数（演示撤版用，上限 30s）
+        <input id="delay" value="0" size="8" />
+      </label>
+      <button type="submit">试算得分</button>
+    </form>
+    <div id="score-meta" class="msg"></div>
+    <div class="table-wrap">
+      <table id="score-table">
+        <thead>
+          <tr>
+            <th>请求版本编号</th><th>规范编号(v1)</th><th>词项</th><th>角色</th>
+            <th>logit</th><th>score</th>
+          </tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>3. 撤版演示（一键）</h2>
+    <ol>
+      <li>用 v2、延迟 <code>5</code> 秒发起试算（请求先被受理并冻结编号快照）；</li>
+      <li>立刻撤下 v2，在途请求仍按受理时的 v2 编号回包；</li>
+      <li>撤下后新的 v2 请求被拒绝（409），v1 不受影响。</li>
+    </ol>
+    <div class="row">
+      <button id="btn-demo">运行撤版演示（约 5 秒）</button>
+    </div>
+    <pre id="demo-log">（点击按钮开始）</pre>
+  </section>
+
+  <section class="card">
+    <h2>4. 两版编号对照（只换编号，词项与角色不变）</h2>
+    <div class="table-wrap">
+      <table id="vocab-table">
+        <thead>
+          <tr><th>规范编号(v1)</th><th>v2 编号</th><th>词项</th><th>特殊词角色</th></tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </section>
+
+  <script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>
