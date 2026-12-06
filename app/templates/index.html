@@ -80,7 +80,80 @@
   </section>
 
   <section class="card">
-    <h2>4. 两版编号对照（只换编号，词项与角色不变）</h2>
+    <h2>4. 输出层分片试算（两个独立工作进程各持半片输出层）</h2>
+    <p class="sub">
+      协调进程只跑 trunk，把共享隐状态并发发给 <code>shard-a</code> / <code>shard-b</code>；
+      每片最多回 <code>K</code> 条候选与定长汇总量（<code>logit_max</code> /
+      <code>exp_sum</code> / <code>shard_size</code>），协调端按整张词表重建 softmax，
+      返回全局前 K（同分按规范编号升序），编号使用<strong>请求版本</strong>。
+      任一分片失败或超过等待上限即指出分片、本次不返回预测；迟到回包只登记不混入重试。
+    </p>
+    <div class="grid">
+      <div>分片健康：<code id="shard-health">加载中…</code></div>
+      <div>迟到回包登记：<code id="shard-late-count">-</code></div>
+      <button id="btn-shard-refresh" type="button">刷新分片状态</button>
+      <button id="btn-shard-clear-late" type="button">清空迟到登记</button>
+    </div>
+    <form id="sharded-form">
+      <div class="grid">
+        <label>词表版本
+          <select id="sh-version">
+            <option value="v1">v1（旧版编号，始终可用）</option>
+            <option value="v2">v2（新版编号，可撤下）</option>
+          </select>
+        </label>
+        <label>前缀词元编号（逗号分隔，自动补 <code>&lt;bos&gt;</code>）
+          <input id="sh-input-ids" value="4, 5, 6" size="24" />
+        </label>
+        <label>K（每片最多回 K 条，全局取前 K）
+          <input id="sh-top-k" type="number" min="1" max="20" value="5" size="6" />
+        </label>
+        <label>本次等待上限（秒，0.05~30）
+          <input id="sh-timeout" type="number" min="0.05" max="30" step="0.05" value="5" size="8" />
+        </label>
+      </div>
+      <div class="grid">
+        <label>分片 0（shard-a）注入延迟秒数
+          <input id="sh-delay-0" type="number" min="0" max="30" step="0.1" value="0" size="6" />
+        </label>
+        <label>分片 1（shard-b）注入延迟秒数
+          <input id="sh-delay-1" type="number" min="0" max="30" step="0.1" value="0" size="6" />
+        </label>
+        <label class="check">模拟失败分片
+          <select id="sh-fail">
+            <option value="">无（正常试算）</option>
+            <option value="0">分片 0（shard-a）报错</option>
+            <option value="1">分片 1（shard-b）报错</option>
+          </select>
+        </label>
+      </div>
+      <div class="row">
+        <button type="submit">分片试算</button>
+        <button id="btn-shard-demo" type="button" class="demo">一键演示：对照 / 超时重试 / 迟到隔离</button>
+      </div>
+    </form>
+    <div id="sharded-meta" class="msg"></div>
+    <div class="table-wrap">
+      <table id="sharded-table">
+        <thead>
+          <tr>
+            <th>全局名次</th><th>请求版本编号</th><th>规范编号(v1)</th><th>词项</th>
+            <th>角色</th><th>logit</th><th>score</th><th>来自分片</th>
+          </tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+    </div>
+    <h3>分片回包摘要（定长汇总量 + 候选条数）</h3>
+    <pre id="sharded-shards">（试算后展示）</pre>
+    <h3>与单机 /score 对照</h3>
+    <pre id="sharded-compare">（试算后展示）</pre>
+    <h3>超时/失败与迟到回包演示日志</h3>
+    <pre id="shard-demo-log">（点击“一键演示”开始）</pre>
+  </section>
+
+  <section class="card">
+    <h2>5. 两版编号对照（只换编号，词项与角色不变）</h2>
     <div class="table-wrap">
       <table id="vocab-table">
         <thead>

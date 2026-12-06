@@ -170,3 +170,234 @@ $("btn-demo").addEventListener("click", async () => {
 
 refreshStatus();
 loadVocab();
+
+// ============ 输出层分片试算 ============
+
+function parseIdList(text) {
+  return text
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .map((s) => {
+      if (!/^-?\d+$/.test(s)) throw new Error(`编号必须是整数：${s}`);
+      return parseInt(s, 10);
+    });
+}
+
+async function refreshShardStatus() {
+  const data = await getJSON("/sharding/status");
+  const health = data.health
+    .map((h) => `${h.shard}=${h.ok ? "ok" : "异常"}`)
+    .join(" | ");
+  $("shard-health").textContent = health;
+  $("shard-late-count").textContent = String(data.late_responses.length);
+  return data;
+}
+
+function renderSharded(data) {
+  const meta = $("sharded-meta");
+  meta.className = "msg";
+  const c = data.consistency;
+  meta.textContent =
+    `调用 #${data.call_id}（${data.version}）｜输入词项：[${data.input_tokens.join(", ")}]` +
+    `｜规范编号：[${data.canonical_input_ids.join(", ")}]｜K=${data.top_k}` +
+    `｜等待上限 ${data.timeout_seconds}s，实际 ${data.elapsed_seconds}s` +
+    `｜与单机对照：名次${c.order_match ? "一致 ✓" : "不一致 ✗"}，` +
+    `概率最大差 ${c.max_abs_score_diff.toExponential(2)}`;
+
+  const tbody = $("sharded-table").querySelector("tbody");
+  tbody.innerHTML = "";
+  for (const row of data.top_k_scores) {
+    const tr = document.createElement("tr");
+    tr.innerHTML =
+      `<td>${row.rank}</td><td>${row.token_id}</td><td>${row.canonical_id}</td>` +
+      `<td>${row.token}</td><td>${row.role ?? ""}</td>` +
+      `<td>${row.logit.toFixed(6)}</td><td>${row.score.toFixed(6)}</td>` +
+      `<td>分片 ${row.from_shard}</td>`;
+    tbody.appendChild(tr);
+  }
+
+  $("sharded-shards").textContent = JSON.stringify(
+    data.shards.map((s) => ({
+      shard: s.shard,
+      range: `[${s.canon_start}, ${s.canon_end})`,
+      shard_size: s.shard_size,
+      logit_max: Number(s.logit_max.toFixed(9)),
+      exp_sum: Number(s.exp_sum.toFixed(9)),
+      candidates_returned: s.candidates_returned,
+      delay_seconds: s.delay_seconds,
+    })),
+    null,
+    2
+  );
+
+  const shardIds = data.top_k_scores.map((r) => r.canonical_id);
+  const singleIds = data.single_machine_top_k.map((r) => r.canonical_id);
+  const diffs = data.top_k_scores.map((r, i) => {
+    const s = data.single_machine_top_k[i];
+    return Math.abs(r.score - s.score);
+  });
+  $("sharded-compare").textContent = JSON.stringify(
+    {
+      全局前K规范编号: shardIds,
+      单机前K规范编号: singleIds,
+      编号顺序一致: JSON.stringify(shardIds) === JSON.stringify(singleIds),
+      逐位概率最大绝对差: Math.max(...diffs),
+      整表重建概率和: data.reconstructed_prob_total,
+      全局log_partition: data.global_log_partition,
+    },
+    null,
+    2
+  );
+}
+
+async function submitSharded(overrides = {}) {
+  const version = overrides.version ?? $("sh-version").value;
+  const inputIds = overrides.input_ids ?? parseIdList($("sh-input-ids").value);
+  const topK = overrides.top_k ?? parseInt($("sh-top-k").value, 10);
+  const timeout = overrides.timeout ?? parseFloat($("sh-timeout").value);
+  const shardDelays = overrides.shard_delays ?? {
+    0: parseFloat($("sh-delay-0").value || "0") || 0,
+    1: parseFloat($("sh-delay-1").value || "0") || 0,
+  };
+  const failSel = overrides.fail_shards ? overrides.fail_shards.join(",") : $("sh-fail").value;
+  const failShards = failSel === "" ? [] : [parseInt(failSel, 10)];
+
+  return postJSON("/score/sharded", {
+    version,
+    input_ids: inputIds,
+    top_k: topK,
+    timeout,
+    shard_delays: shardDelays,
+    fail_shards: failShards,
+  });
+}
+
+$("sharded-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  try {
+    const data = await submitSharded();
+    renderSharded(data);
+  } catch (e) {
+    const meta = $("sharded-meta");
+    meta.className = "msg err";
+    const failed = (e.data && e.data.failed_shards) || [];
+    const detail = failed
+      .map((f) => `${f.shard}(index=${f.shard_index}, ${f.reason})`)
+      .join("；");
+    meta.textContent =
+      `分片试算失败（HTTP ${e.status ?? "?"}）：${e.message}` +
+      (detail ? `｜失败分片：${detail}｜本次未返回预测` : "");
+    $("sharded-table").querySelector("tbody").innerHTML = "";
+  }
+  await refreshShardStatus();
+});
+
+$("btn-shard-refresh").addEventListener("click", refreshShardStatus);
+$("btn-shard-clear-late").addEventListener("click", async () => {
+  await postJSON("/sharding/late/clear", {});
+  await refreshShardStatus();
+});
+
+// 一键演示：① 正常试算与单机对照 ② 超时不返回预测 ③ 重试成功且迟到回包被隔离
+$("btn-shard-demo").addEventListener("click", async () => {
+  const btn = $("btn-shard-demo");
+  if (btn.disabled) return;
+  btn.disabled = true;
+  const log = $("shard-demo-log");
+  const lines = [];
+  const say = (s) => {
+    lines.push(s);
+    log.textContent = lines.join("\n");
+  };
+  try {
+    await postJSON("/sharding/late/clear", {});
+    const ids = parseIdList($("sh-input-ids").value);
+
+    // ① 正常分片试算，并与单机 /score 逐位对照
+    const ok = await submitSharded({
+      input_ids: ids,
+      top_k: 5,
+      timeout: 5,
+      shard_delays: { 0: 0, 1: 0 },
+    });
+    const single = await postJSON("/score", {
+      version: $("sh-version").value,
+      input_ids: ids,
+      delay: 0,
+    });
+    const singleByCanon = Object.fromEntries(
+      single.scores.map((r) => [r.canonical_id, r.score])
+    );
+    const fullMatch = ok.top_k_scores.every(
+      (r) => Math.abs(r.score - singleByCanon[r.canonical_id]) < 1e-12
+    );
+    say(
+      `① 正常试算：全局前K=${JSON.stringify(ok.top_k_scores.map((r) => r.canonical_id))}，` +
+        `与单机 /score 逐位概率一致：${fullMatch ? "是 ✓" : "否 ✗"}，` +
+        `最大差=${ok.consistency.max_abs_score_diff.toExponential(2)}`
+    );
+
+    // ② 给分片 1 注入超过等待上限的延迟 -> 超时，指出分片，不返回预测
+    try {
+      await submitSharded({
+        input_ids: ids,
+        top_k: 5,
+        timeout: 0.8,
+        shard_delays: { 0: 0, 1: 2 },
+      });
+      say("② 意外：超时场景竟然成功了？！");
+    } catch (e) {
+      const failed = (e.data && e.data.failed_shards) || [];
+      say(
+        `② 超时（等待上限 0.8s，分片1 延迟 2s）：HTTP ${e.status}，` +
+          `失败分片=${JSON.stringify(failed)}；本次未返回预测。`
+      );
+    }
+
+    // 等待迟到回包回到协调端并被登记（分片 1 约在超时后 1.2s 返回）
+    await new Promise((r) => setTimeout(r, 2500));
+    let status = await refreshShardStatus();
+    say(
+      `③ 迟到回包登记数=${status.late_responses.length}（call_id=` +
+        `${status.late_responses.map((x) => x.call_id).join(",") || "-"}），已被丢弃。`
+    );
+
+    // ④ 立即重试（无延迟）：必须成功，且结果不被上一轮迟到回包污染
+    const retry = await submitSharded({
+      input_ids: ids,
+      top_k: 5,
+      timeout: 5,
+      shard_delays: { 0: 0, 1: 0 },
+    });
+    const retryIds = JSON.stringify(retry.top_k_scores.map((r) => r.canonical_id));
+    const firstIds = JSON.stringify(ok.top_k_scores.map((r) => r.canonical_id));
+    say(
+      `④ 超时后重试成功：call_id=${retry.call_id}，前K=${retryIds}，` +
+        `与首轮一致：${retryIds === firstIds ? "是 ✓" : "否 ✗"}；迟到回包未混入。`
+    );
+
+    // ⑤ 失败注入：分片 0 直接报错，同样不返回预测并指出分片
+    try {
+      await submitSharded({
+        input_ids: ids,
+        top_k: 3,
+        timeout: 5,
+        fail_shards: [0],
+      });
+      say("⑤ 意外：失败注入场景竟然成功了？！");
+    } catch (e) {
+      const failed = (e.data && e.data.failed_shards) || [];
+      say(`⑤ 注入分片0故障：HTTP ${e.status}，失败分片=${JSON.stringify(failed)}，未返回预测。`);
+    }
+
+    status = await refreshShardStatus();
+    say(`⑥ 演示结束，迟到登记仍为 ${status.late_responses.length} 条（可手动清空）。`);
+  } catch (e) {
+    say(`演示异常：${e.message}`);
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+refreshShardStatus();

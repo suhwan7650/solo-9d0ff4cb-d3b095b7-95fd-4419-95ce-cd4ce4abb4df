@@ -10,7 +10,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app ./app
-COPY run.py .
+COPY run.py run_shard.py ./
 
 EXPOSE 8000
 

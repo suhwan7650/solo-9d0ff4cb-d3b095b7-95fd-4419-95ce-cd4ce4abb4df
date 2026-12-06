@@ -14,7 +14,13 @@ import time
 
 from flask import Flask, jsonify, render_template, request
 
-from .model import MAX_POSITIONS, TinyNumpyLM
+from .model import MAX_POSITIONS, NUM_SHARDS, TinyNumpyLM
+from .shard_client import ShardCallError, ShardClient
+from .sharding import (
+    MAX_SHARD_WAIT_SECONDS,
+    ShardingService,
+    default_shard_endpoints,
+)
 from .vocab import (
     CANON_TOKENS,
     SPECIAL_ROLES,
@@ -58,6 +64,17 @@ class ModelService:
     def enabled_versions(self) -> list[str]:
         with self._lock:
             return [name for name in ("v1", "v2") if name in self._enabled]
+
+    def ensure_version_enabled(self, version_name: str) -> None:
+        """版本受理校验（不含在途登记）：未启用则计拒绝并抛 ServiceError(409)。"""
+        with self._lock:
+            if version_name not in self._enabled:
+                self.rejected_counts[version_name] += 1
+                raise ServiceError(
+                    409,
+                    f"版本 {version_name} 已撤下，当前仅接受："
+                    f"{', '.join(sorted(self._enabled))}",
+                )
 
     def set_v2_enabled(self, enabled: bool) -> dict[str, object]:
         with self._lock:
@@ -188,9 +205,29 @@ def create_app() -> Flask:
     service = ModelService()
     app.config["MODEL_SERVICE"] = service
 
+    # 分片协调：trunk 在本进程，输出层两片在两个独立工作进程（见 shard_worker）
+    shard_client = ShardClient(default_shard_endpoints())
+    sharding = ShardingService(service.model, shard_client)
+    app.config["SHARDING_SERVICE"] = sharding
+
     @app.errorhandler(ServiceError)
     def _handle_service_error(err: ServiceError):
         return jsonify({"error": err.message, "status": err.status_code}), err.status_code
+
+    @app.errorhandler(ShardCallError)
+    def _handle_shard_call_error(err: ShardCallError):
+        # 任一分片失败/超时：明确指出分片，本次不返回预测
+        return (
+            jsonify(
+                {
+                    "error": err.message,
+                    "status": 504 if err.timeout else 502,
+                    "failed_shards": err.failed_shards,
+                    "timeout": err.timeout,
+                }
+            ),
+            504 if err.timeout else 502,
+        )
 
     @app.errorhandler(400)
     def _handle_bad_request(_err):
@@ -270,6 +307,85 @@ def create_app() -> Flask:
         delay = min(float(delay), MAX_DELAY_SECONDS)
 
         result = service.score(version_name, input_ids, delay)
+        return jsonify(result)
+
+    # ---------------- 分片试算 ----------------
+    @app.get("/sharding/status")
+    def sharding_status():
+        """两个分片工作进程的健康状态、覆盖区间与迟到回包登记。"""
+        return jsonify(
+            {
+                "num_shards": NUM_SHARDS,
+                "max_wait_seconds": MAX_SHARD_WAIT_SECONDS,
+                "endpoints": [
+                    {"shard_index": ep.index, "shard": ep.name, "url": ep.url}
+                    for ep in shard_client.endpoints
+                ],
+                "health": shard_client.health(),
+                "late_responses": shard_client.late_responses(),
+            }
+        )
+
+    @app.post("/sharding/late/clear")
+    def sharding_late_clear():
+        cleared = shard_client.clear_late_responses()
+        return jsonify({"cleared": cleared})
+
+    @app.post("/score/sharded")
+    def score_sharded():
+        """分片试算：两个工作进程各算自己那段输出层，协调端汇总全局前 K。
+
+        body:
+          version: "v1" | "v2"
+          input_ids: 该版本编号的前缀（自动补 BOS）
+          top_k: 1..VOCAB_SIZE
+          timeout: 本次等待上限（秒，0.05~30）
+          shard_delays: {"0": 秒, "1": 秒}  可选，给指定分片注入延迟
+          fail_shards: [0|1, ...]           可选，让指定分片直接报错
+        """
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict):
+            raise ServiceError(400, "请求体必须是 JSON 对象")
+
+        version_name = body.get("version", "v1")
+        input_ids = body.get("input_ids", [])
+        if not isinstance(input_ids, list) or not all(
+            isinstance(i, int) and not isinstance(i, bool) for i in input_ids
+        ):
+            raise ServiceError(400, "input_ids 必须是整数数组")
+        if len(input_ids) >= MAX_POSITIONS:
+            raise ServiceError(
+                400, f"前缀最多 {MAX_POSITIONS - 1} 个词元（自动补 BOS 后不超过 {MAX_POSITIONS}）"
+            )
+        # 版本受理与单机 /score 同一套开关语义（失败抛 ServiceError -> 409 并计拒绝）
+        if version_name not in VERSIONS:
+            raise ServiceError(400, f"未知版本 {version_name!r}，可选 v1 / v2")
+        service.ensure_version_enabled(version_name)
+        for i in input_ids:
+            if not 0 <= i < VOCAB_SIZE:
+                raise ServiceError(
+                    400, f"编号 {i} 超出 {version_name} 词表范围 [0, {VOCAB_SIZE - 1}]"
+                )
+
+        # 参数默认值；具体校验统一在 ShardingService.score_sharded 内完成，
+        # 这里把 ValueError 转成 400，ShardCallError 交由全局 errorhandler 处理。
+        top_k = body.get("top_k", 5)
+        timeout = body.get("timeout", 5.0)
+        shard_delays = body.get("shard_delays")
+        fail_shards = body.get("fail_shards")
+
+        try:
+            result = sharding.score_sharded(
+                version_name=version_name,
+                input_ids=input_ids,
+                top_k=top_k,
+                timeout=timeout,
+                shard_delays=shard_delays,
+                fail_shards=fail_shards,
+            )
+        except ValueError as err:
+            raise ServiceError(400, str(err)) from err
+        # ShardCallError 由全局 errorhandler 转 502/504（指出分片、不返回预测）
         return jsonify(result)
 
     return app

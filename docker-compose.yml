@@ -1,12 +1,54 @@
 services:
+  # 输出层分片 0：只持有 W2/b2 的前半段行（规范编号 0..9）
+  shard-a:
+    build: .
+    image: dual-token-numpy-lm:latest
+    container_name: lm-shard-a
+    command: ["python", "run_shard.py", "--shard", "0", "--port", "8101"]
+    environment:
+      PORT: "8101"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import json,urllib.request; r=urllib.request.urlopen('http://127.0.0.1:8101/health', timeout=2); assert json.load(r)['status']=='ok'"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+
+  # 输出层分片 1：只持有 W2/b2 的后半段行（规范编号 10..19）
+  shard-b:
+    build: .
+    image: dual-token-numpy-lm:latest
+    container_name: lm-shard-b
+    command: ["python", "run_shard.py", "--shard", "1", "--port", "8101"]
+    environment:
+      PORT: "8101"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import json,urllib.request; r=urllib.request.urlopen('http://127.0.0.1:8101/health', timeout=2); assert json.load(r)['status']=='ok'"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+
+  # Web/协调进程：trunk 推理 + 分片调度，试跑页入口
   lm-trial:
     build: .
     image: dual-token-numpy-lm:latest
     container_name: dual-token-numpy-lm
+    command: ["python", "run.py"]
     ports:
       - "8000:8000"
     environment:
       PORT: "8000"
+      # compose 服务名 DNS：两个独立分片工作进程
+      SHARD_URLS: "http://shard-a:8101,http://shard-b:8101"
+      SHARD_NAMES: "shard-a,shard-b"
+    depends_on:
+      shard-a:
+        condition: service_healthy
+      shard-b:
+        condition: service_healthy
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "python", "-c", "import json,urllib.request; r=urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2); assert json.load(r)['status']=='ok'"]

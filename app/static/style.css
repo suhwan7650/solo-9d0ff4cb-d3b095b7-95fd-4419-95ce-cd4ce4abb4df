@@ -53,6 +53,9 @@ button {
 }
 button:hover { filter: brightness(1.08); }
 button.danger { background: var(--danger); color: #1e0b0d; }
+button.demo { background: #c792ea; color: #1a0f26; }
+
+label.check { display: flex; align-items: center; gap: 6px; }
 
 label { display: block; margin: 8px 0; }
 select, input {
